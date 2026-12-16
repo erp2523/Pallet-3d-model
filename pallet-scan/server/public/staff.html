@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Staff · Upload Pallet Scans</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/vendor/model-viewer.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap toolbar">
+    <div>
+      <h1>Upload pallet scans</h1>
+      <p>Staff only. Scans you upload appear on the <a href="/" target="_blank">customer lookup page</a> right away.</p>
+    </div>
+    <button id="logout" class="hidden">Sign out</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- Sign in -->
+  <section id="login" class="card">
+    <h2>Sign in</h2>
+    <p class="meta">Enter the staff key (on Render it's <code>WAREHOUSE_API_KEY</code> under Environment).</p>
+    <form id="loginForm" class="row">
+      <input id="key" type="password" placeholder="Staff key" autocomplete="current-password" aria-label="Staff key" required>
+      <button class="primary">Sign in</button>
+    </form>
+    <label style="display:flex;gap:8px;align-items:center"><input id="remember" type="checkbox" style="width:auto"> Remember on this device</label>
+    <div id="loginMsg" class="msg err"></div>
+  </section>
+
+  <div id="app" class="hidden">
+    <!-- Upload -->
+    <section class="card">
+      <h2>New scan</h2>
+      <form id="uploadForm" novalidate>
+        <h3>1. 3D model</h3>
+        <div id="drop" class="drop" tabindex="0" role="button">
+          <b>Drop .glb and/or .usdz files here</b>, or click to choose<br>
+          <span class="meta">GLB shows in 3D on every device. USDZ gives the sharpest AR on iPhone. Upload both if your scanning app exports both.</span>
+        </div>
+        <!-- No "accept" filter: iPhone greys out .glb files it doesn't recognise. addFiles() checks the extension. -->
+        <input id="fileInput" type="file" multiple hidden>
+        <ul id="fileList" class="files"></ul>
+        <div id="preview" class="preview hidden">
+          <model-viewer id="previewViewer" camera-controls auto-rotate shadow-intensity="1" alt="Preview of uploaded scan"></model-viewer>
+          <div class="meta">Size and picture are filled in automatically from the GLB. Check them below.</div>
+        </div>
+
+        <h3>2. Product</h3>
+        <div class="grid2">
+          <label>SKU *<input id="sku" list="skuList" required autocomplete="off" placeholder="SKU-1042"></label>
+          <label>Product name *<input id="name" required placeholder="Extra Virgin Olive Oil 1L (case of 12)"></label>
+          <label>Category<input id="category" placeholder="Grocery"></label>
+          <label>Description<input id="description" placeholder="Shown to customers"></label>
+        </div>
+        <datalist id="skuList"></datalist>
+        <div id="skuNote" class="meta"></div>
+
+        <h3>3. Pallet</h3>
+        <div class="grid3">
+          <label>Pallet ID / LPN<input id="palletId" placeholder="PAL-88213"></label>
+          <label>Lot / batch<input id="lot" placeholder="L2026-12"></label>
+          <label>Units on pallet<input id="quantity" type="number" min="0" inputmode="numeric"></label>
+          <label>Width (cm)<input id="width" type="number" min="0" step="0.1" inputmode="decimal"></label>
+          <label>Depth (cm)<input id="depth" type="number" min="0" step="0.1" inputmode="decimal"></label>
+          <label>Height (cm)<input id="height" type="number" min="0" step="0.1" inputmode="decimal"></label>
+        </div>
+        <div class="grid2" style="margin-top:10px">
+          <label>Scanned by<input id="scannedBy" placeholder="Your name"></label>
+          <label>Notes<input id="notes"></label>
+        </div>
+
+        <div style="margin-top:16px">
+          <button id="submit" class="primary">Upload scan</button>
+        </div>
+        <progress id="progress" class="hidden" max="1" value="0" style="margin-top:10px"></progress>
+        <div id="uploadMsg" class="msg"></div>
+      </form>
+    </section>
+
+    <!-- Manage -->
+    <section class="card">
+      <div class="toolbar">
+        <h2>Uploaded products</h2>
+        <input id="filter" type="search" placeholder="Filter…" style="max-width:220px" aria-label="Filter products">
+      </div>
+      <div id="list" class="list"></div>
+    </section>
+  </div>
+</main>
+
+<dialog id="qrDialog">
+  <h2 id="qrTitle">Customer link</h2>
+  <p class="meta">Scan with a phone camera to open this pallet in 3D. Print it on the pallet label or packing slip.</p>
+  <img id="qrImg" class="qr" alt="QR code">
+  <p><a id="qrLink" target="_blank"></a></p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+
+<script type="module">
+import { esc, fmtDims } from '/shared.js';
+const $ = (s) => document.querySelector(s);
+const state = { key: sessionStorage.getItem('staffKey') ?? localStorage.getItem('staffKey') ?? '', files: { glb: null, usdz: null }, thumbnail: null, products: [] };
+
+// ---------- Sign in ----------
+async function checkKey(key) {
+  const res = await fetch('/api/staff/check', { headers: { 'x-api-key': key } });
+  return res.ok;
+}
+async function enter() {
+  $('#login').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  $('#logout').classList.remove('hidden');
+  $('#scannedBy').value = localStorage.getItem('scannedBy') ?? '';
+  await loadProducts();
+}
+$('#loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const key = $('#key').value.trim();
+  $('#loginMsg').textContent = '';
+  try {
+    if (!(await checkKey(key))) { $('#loginMsg').textContent = 'That key is not right.'; return; }
+  } catch { $('#loginMsg').textContent = 'Cannot reach the server.'; return; }
+  state.key = key;
+  ($('#remember').checked ? localStorage : sessionStorage).setItem('staffKey', key);
+  enter();
+});
+$('#logout').addEventListener('click', () => {
+  sessionStorage.removeItem('staffKey'); localStorage.removeItem('staffKey'); location.reload();
+});
+if (state.key) checkKey(state.key).then((ok) => ok && enter()).catch(() => {});
+
+// ---------- Files ----------
+const drop = $('#drop');
+drop.addEventListener('click', () => $('#fileInput').click());
+drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#fileInput').click(); } });
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
+$('#fileInput').addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
+
+function addFiles(list) {
+  for (const f of list) {
+    const ext = f.name.split('.').pop().toLowerCase();
+    if (ext === 'glb' || ext === 'usdz') state.files[ext] = f;
+    else showMsg(`Skipped "${f.name}": only .glb and .usdz files are accepted. (Export as GLB from your scanning app.)`, true);
+  }
+  renderFiles();
+  if (state.files.glb) previewGlb(state.files.glb);
+}
+
+function renderFiles() {
+  const mb = (f) => (f.size / 1048576).toFixed(1) + ' MB';
+  $('#fileList').innerHTML = Object.entries(state.files).filter(([, f]) => f).map(([k, f]) =>
+    `<li>✓ ${k.toUpperCase()}: ${esc(f.name)} <span class="meta">(${mb(f)})</span> <button type="button" data-remove="${k}" style="padding:2px 8px;font-size:12px">Remove</button></li>`).join('');
+  if (!state.files.glb) { $('#preview').classList.add('hidden'); state.thumbnail = null; }
+}
+$('#fileList').addEventListener('click', (e) => {
+  const k = e.target.dataset.remove;
+  if (k) { state.files[k] = null; renderFiles(); }
+});
+
+let previewUrl;
+function previewGlb(file) {
+  const mv = $('#previewViewer');
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = URL.createObjectURL(file);
+  $('#preview').classList.remove('hidden');
+  mv.addEventListener('load', async () => {
+    // Bounding box in metres (scanning apps export real-world scale). Y is up.
+    const d = mv.getDimensions();
+    const footprint = [d.x, d.z].sort((a, b) => b - a);
+    $('#width').value = (footprint[0] * 100).toFixed(1);
+    $('#depth').value = (footprint[1] * 100).toFixed(1);
+    $('#height').value = (d.y * 100).toFixed(1);
+    // Wait for a couple of frames so the model is drawn, then grab a picture for the thumbnail.
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    try { state.thumbnail = await mv.toBlob({ mimeType: 'image/jpeg', qualityArgument: 0.85, idealAspect: true }); }
+    catch { state.thumbnail = null; }
+  }, { once: true });
+  mv.src = previewUrl;
+}
+
+// ---------- Product autofill ----------
+$('#sku').addEventListener('change', () => {
+  const p = state.products.find((x) => x.sku.toLowerCase() === $('#sku').value.trim().toLowerCase());
+  if (p) {
+    $('#sku').value = p.sku; $('#name').value = p.name; $('#category').value = p.category; $('#description').value = p.description;
+    $('#skuNote').textContent = `Existing product. This scan will be added to its ${p.scans.length} other scan(s).`;
+  } else {
+    $('#skuNote').textContent = $('#sku').value.trim() ? 'New product: it will be created.' : '';
+  }
+});
+
+// ---------- Upload ----------
+function showMsg(text, isError = false, html = false) {
+  const el = $('#uploadMsg');
+  el.className = 'msg ' + (isError ? 'err' : 'ok');
+  el[html ? 'innerHTML' : 'textContent'] = text;
+}
+
+function api(path, opts = {}) {
+  return fetch(path, { ...opts, headers: { ...(opts.headers ?? {}), 'x-api-key': state.key } }).then(async (res) => {
+    if (res.status === 204) return null;
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error ?? `Server error ${res.status}`);
+    return body;
+  });
+}
+
+// XHR (not fetch) so we can show upload progress for big model files.
+function uploadWithProgress(url, form) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.setRequestHeader('x-api-key', state.key);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) $('#progress').value = e.loaded / e.total; };
+    xhr.onload = () => {
+      const body = JSON.parse(xhr.responseText || '{}');
+      xhr.status < 300 ? resolve(body) : reject(new Error(body.error ?? `Server error ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error('Network error: check your connection and try again.'));
+    xhr.send(form);
+  });
+}
+
+$('#uploadForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const sku = $('#sku').value.trim(), name = $('#name').value.trim();
+  if (!state.files.glb && !state.files.usdz) return showMsg('Add a .glb or .usdz file first.', true);
+  if (!sku || !name) return showMsg('SKU and product name are required.', true);
+
+  $('#submit').disabled = true;
+  $('#progress').classList.remove('hidden');
+  $('#progress').value = 0;
+  showMsg('Uploading…');
+  try {
+    await api('/api/products/' + encodeURIComponent(sku), {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, category: $('#category').value.trim(), description: $('#description').value.trim() }),
+    });
+    const form = new FormData();
+    for (const id of ['palletId', 'lot', 'quantity', 'notes', 'scannedBy']) form.append(id, $('#' + id).value.trim());
+    for (const id of ['width', 'depth', 'height']) {
+      const cm = parseFloat($('#' + id).value);
+      if (cm > 0) form.append(id, String(cm / 100));
+    }
+    if (state.files.glb) form.append('glb', state.files.glb);
+    if (state.files.usdz) form.append('model', state.files.usdz);
+    if (state.thumbnail) form.append('thumbnail', state.thumbnail, 'thumb.jpg');
+    localStorage.setItem('scannedBy', $('#scannedBy').value.trim());
+
+    const scan = await uploadWithProgress('/api/products/' + encodeURIComponent(sku) + '/scans', form);
+    showMsg(`Uploaded. <a href="/scan/${esc(scan.id)}" target="_blank">Open the customer view</a> · <a href="#" data-qr="${esc(scan.id)}" data-title="${esc(name)}">Show QR code</a>`, false, true);
+    resetForm();
+    await loadProducts();
+  } catch (err) {
+    showMsg(err.message, true);
+  } finally {
+    $('#submit').disabled = false;
+    $('#progress').classList.add('hidden');
+  }
+});
+
+function resetForm() {
+  state.files = { glb: null, usdz: null };
+  state.thumbnail = null;
+  renderFiles();
+  for (const id of ['palletId', 'lot', 'quantity', 'notes', 'width', 'depth', 'height']) $('#' + id).value = '';
+}
+
+// ---------- Manage ----------
+async function loadProducts() {
+  state.products = await api('/api/products');
+  $('#skuList').innerHTML = state.products.map((p) => `<option value="${esc(p.sku)}">${esc(p.name)}</option>`).join('');
+  renderList();
+}
+
+function renderList() {
+  const term = $('#filter').value.trim().toLowerCase();
+  const products = state.products.filter((p) => !term || `${p.sku} ${p.name} ${p.scans.map((s) => s.palletId + ' ' + s.lot).join(' ')}`.toLowerCase().includes(term));
+  if (!products.length) {
+    $('#list').innerHTML = term ? '<div class="empty">No matches.</div>'
+      : '<div class="empty">No products yet. Upload your first scan above, or <button type="button" data-demo>Add demo pallet</button> to try the customer page.</div>';
+    return;
+  }
+  $('#list').innerHTML = products.map((p) => `
+    <h3 class="toolbar"><span>${esc(p.name)} <span class="meta">SKU ${esc(p.sku)}</span></span>
+      <button class="danger" data-del-product="${esc(p.sku)}" style="font-size:12px;padding:4px 10px">Delete product</button></h3>
+    ${p.scans.length ? p.scans.map((s) => `
+      <div class="item">
+        <img src="${esc(s.thumbnailUrl ?? '')}" alt="" onerror="this.style.visibility='hidden'">
+        <div>
+          <b>${s.palletId ? 'Pallet ' + esc(s.palletId) : 'Scan'}</b>${s.lot ? ` · Lot ${esc(s.lot)}` : ''}
+          <div class="meta">${s.dimensions ? fmtDims(s.dimensions) + ' · ' : ''}${[s.glbUrl && 'GLB', s.modelUrl && 'USDZ'].filter(Boolean).join(' + ')} · ${new Date(s.scannedAt).toLocaleString()}${s.scannedBy ? ' · ' + esc(s.scannedBy) : ''}</div>
+        </div>
+        <div class="actions">
+          <a class="btnlink" href="/scan/${esc(s.id)}" target="_blank">View</a>
+          <button type="button" data-qr="${esc(s.id)}" data-title="${esc(p.name)}">QR</button>
+          <button type="button" class="danger" data-del-scan="${esc(s.id)}">Delete</button>
+        </div>
+      </div>`).join('') : '<div class="meta item" style="display:block">No scans.</div>'}
+  `).join('');
+}
+$('#filter').addEventListener('input', renderList);
+
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-qr],[data-del-scan],[data-del-product],[data-demo]');
+  if (!t) return;
+  e.preventDefault();
+  if (t.hasAttribute('data-demo')) {
+    t.disabled = true;
+    await api('/api/demo-pallet', { method: 'POST' }).catch((err) => alert(err.message));
+    loadProducts();
+  } else if (t.dataset.qr) {
+    const url = `${location.origin}/scan/${t.dataset.qr}`;
+    $('#qrTitle').textContent = t.dataset.title;
+    $('#qrImg').src = `/scan/${t.dataset.qr}/qr.svg`;
+    $('#qrLink').href = url; $('#qrLink').textContent = url;
+    $('#qrDialog').showModal();
+  } else if (t.dataset.delScan) {
+    if (!confirm('Delete this scan? Customers will no longer see it.')) return;
+    await api('/api/scans/' + encodeURIComponent(t.dataset.delScan), { method: 'DELETE' }).catch((err) => alert(err.message));
+    loadProducts();
+  } else if (t.dataset.delProduct) {
+    if (!confirm(`Delete product ${t.dataset.delProduct} and all its scans?`)) return;
+    await api('/api/products/' + encodeURIComponent(t.dataset.delProduct), { method: 'DELETE' }).catch((err) => alert(err.message));
+    loadProducts();
+  }
+});
+</script>
+</body>
+</html>

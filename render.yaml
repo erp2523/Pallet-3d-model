@@ -1,0 +1,22 @@
+# Render Blueprint for the Pallet 3D scan server (pallet-scan/server).
+# Render dashboard → New → Blueprint → pick this repo and branch.
+services:
+  - type: web
+    name: pallet-scan
+    runtime: node
+    rootDir: pallet-scan/server
+    plan: starter            # a persistent disk needs a paid plan
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: WAREHOUSE_API_KEY
+        generateValue: true  # Render creates a random key; copy it into the app's Staff settings
+    disk:
+      name: pallet-scan-data
+      mountPath: /var/data   # products, scans and 3D models live here and survive redeploys
+      sizeGB: 10

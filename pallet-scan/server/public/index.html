@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Product Lookup · 3D Pallet Scans</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/vendor/model-viewer.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>Find your product</h1>
+    <p>Search by product name, SKU, pallet ID or lot number to see the real pallet in 3D.</p>
+  </div>
+</header>
+<main class="wrap">
+  <form id="search" class="row">
+    <input id="q" type="search" placeholder="e.g. SKU-1042, PAL-88213 or 'olive oil'" autocomplete="off" aria-label="Search products">
+    <button class="primary">Search</button>
+  </form>
+  <div id="results" aria-live="polite"></div>
+</main>
+<script type="module">
+import { esc, fmtDims, scanViewer } from '/shared.js';
+const $ = (s) => document.querySelector(s);
+
+function scanCard(s, product, big = false) {
+  return `<article class="scan ${big ? 'big' : ''}">
+    ${scanViewer(s, product.name)}
+    <div class="body">
+      <b>${s.palletId ? 'Pallet ' + esc(s.palletId) : 'Scan'}</b>
+      ${s.lot ? `<div class="meta">Lot ${esc(s.lot)}</div>` : ''}
+      ${s.quantity ? `<div class="meta">${esc(s.quantity)} units</div>` : ''}
+      ${s.dimensions ? `<div class="meta">${fmtDims(s.dimensions)}</div>` : ''}
+      <div class="meta">Scanned ${new Date(s.scannedAt).toLocaleDateString()}</div>
+      ${big ? '' : `<a class="meta" href="/scan/${esc(s.id)}">Open full screen ›</a>`}
+    </div>
+  </article>`;
+}
+
+function productCard(p, big = false) {
+  return `<section class="card">
+    <h2>${esc(p.name)}</h2>
+    <div class="meta">SKU ${esc(p.sku)}${p.category ? ' · ' + esc(p.category) : ''}</div>
+    ${p.description ? `<p>${esc(p.description)}</p>` : ''}
+    ${p.scans.length ? `<div class="scans ${big ? 'one' : ''}">${p.scans.map((s) => scanCard(s, p, big)).join('')}</div>`
+                     : '<div class="empty">No 3D scan yet for this product.</div>'}
+  </section>`;
+}
+
+async function search(q) {
+  $('#results').innerHTML = '<div class="empty">Searching…</div>';
+  try {
+    const res = await fetch('/api/products?q=' + encodeURIComponent(q));
+    const products = await res.json();
+    $('#results').innerHTML = products.length ? products.map((p) => productCard(p)).join('')
+                                              : '<div class="empty">No matching products.</div>';
+  } catch {
+    $('#results').innerHTML = '<div class="empty">Could not load products. Check your connection and try again.</div>';
+  }
+}
+
+async function showScan(id) {
+  const res = await fetch('/api/scans/' + encodeURIComponent(id));
+  if (!res.ok) { $('#results').innerHTML = '<div class="empty">Scan not found.</div>'; return; }
+  const s = await res.json();
+  document.title = `${s.product.name} · 3D scan`;
+  $('#results').innerHTML = productCard({ ...s.product, scans: [s] }, true);
+}
+
+$('#search').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const q = $('#q').value.trim();
+  history.replaceState(null, '', q ? '/?q=' + encodeURIComponent(q) : '/');
+  search(q);
+});
+
+const scanMatch = location.pathname.match(/^\/scan\/([\w-]+)/);
+if (scanMatch) showScan(scanMatch[1]);
+else {
+  const q = new URLSearchParams(location.search).get('q') ?? '';
+  $('#q').value = q;
+  search(q);
+}
+</script>
+</body>
+</html>

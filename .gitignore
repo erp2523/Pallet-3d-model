@@ -1,0 +1,3 @@
+node_modules/
+pallet-scan/server/data/
+pallet-scan/ios/*.xcodeproj
