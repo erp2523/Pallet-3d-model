@@ -30,10 +30,25 @@ If price closes back in the pattern first, it prints "Back inside" and gives no 
 
 "Early buy" marks a bounce off triangle support before the break. It has no stop or target.
 
+## Selective mode (15m only, on by default)
+
+Bigger swings, trades only with the 400 EMA trend, a wider stop (4 ATR or more) and a 3x target.
+
+Tuned on gold from January 2025 to May 2026, then tested once on data it had never seen. Results after 0.02% costs, in R:
+
+| 15m data | Original | Selective |
+| --- | --- | --- |
+| Gold, tuning period | -76.2 (242 trades) | +44.4 (80 trades) |
+| Gold futures, Jun-Nov 2026 (unseen) | -19.7 (85 trades) | -5.7 (24 trades) |
+| Silver futures, Jun-Nov 2026 (unseen) | -31.2 (90 trades) | -11.8 (27 trades) |
+| Gold token (PAXG), 2024 (unseen) | -71.4 (181 trades) | -9.3 (71 trades) |
+
+It loses less mainly because it trades less. It is not a proven profitable 15m system.
+
 ## Good to know
 
 - Signals never move or disappear. Trendlines do update while a pattern is forming.
-- A swing is only confirmed 5 candles later, so very fast patterns are missed.
-- The panel's win/loss count leaves out spread, fees and slippage.
-- The stop (behind the last 8 candles) and target (2x risk) are defaults, not rules from the channel.
+- A swing is only confirmed 5 candles later (8 in selective mode), so very fast patterns are missed.
+- The panel's net result assumes 0.02% cost per trade. Set it to match your broker.
+- The stops and targets are defaults, not rules from the channel.
 - This is a study tool, not financial advice.
