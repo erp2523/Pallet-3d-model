@@ -1,0 +1,499 @@
+//@version=6
+// Draws ascending triangles, falling flags, rising flags and rising wedges, and tells you what they are doing.
+// Two pattern finders run together: SMALL (quick patterns) and BIG (larger, slower patterns).
+// It gives information only: no entries, stops, targets or trades. Not financial advice.
+indicator("Niko Pattern Drawer - no trades, just patterns", "Niko Drawer", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+// ───────────── Inputs ─────────────
+string G1 = "Patterns"
+bool onSmall  = input.bool(true, "Small patterns", inline = "s", group = G1)
+int  pivSmall = input.int(5, "swing size", minval = 2, maxval = 20, inline = "s", group = G1)
+bool onBig    = input.bool(true, "Big patterns  ", inline = "b", group = G1)
+int  pivBig   = input.int(8, "swing size", minval = 3, maxval = 30, inline = "b", group = G1)
+bool useTri   = input.bool(true, "Ascending triangle", group = G1)
+bool useFall  = input.bool(true, "Falling flag", group = G1)
+bool useRise  = input.bool(true, "Rising flag", group = G1)
+bool useWedge = input.bool(true, "Rising wedge", group = G1)
+int  minBars  = input.int(20, "Shortest pattern (candles)", minval = 10, group = G1)
+int  maxBars  = input.int(200, "Longest pattern (candles)", minval = 30, maxval = 400, group = G1)
+float minHt   = input.float(2.5, "Smallest pattern height (x ATR)", minval = 0.5, step = 0.5, group = G1)
+
+string G2 = "Drawing"
+float zoneK   = input.float(0.35, "Gap between double lines (x ATR)", minval = 0.05, step = 0.05, group = G2)
+bool showArr  = input.bool(true, "Arrows for the break to watch", group = G2, tooltip = "Blue = up, red = down. They show direction only and are not price targets.")
+bool showMark = input.bool(true, "Mark breaks, retests and bounces", group = G2)
+int  keepN    = input.int(2, "Finished patterns to keep (each size)", minval = 0, maxval = 40, group = G2, tooltip = "Finished patterns are faded.")
+bool showTable = input.bool(true, "Show info panel", group = G2)
+
+string G3 = "Checklist"
+int  emaLen   = input.int(9, "Fast EMA", minval = 1, group = G3)
+int  trendLen = input.int(400, "Big trend EMA", minval = 50, group = G3)
+float volK    = input.float(1.0, "Volume at least (x 20-candle average)", minval = 0.1, step = 0.1, group = G3)
+string tz     = input.string("America/Los_Angeles", "Time zone", group = G3)
+string sAsia  = input.session("1800-0000", "Asia", group = G3)
+string sLon   = input.session("0000-0630", "London", group = G3)
+string sNy    = input.session("0630-1300", "New York", group = G3)
+
+string G4 = "Alerts (use 'Any alert() function call')"
+bool alNew    = input.bool(true, "New pattern", group = G4)
+bool alBreak  = input.bool(true, "Break", group = G4)
+bool alAfter  = input.bool(true, "Retest held / back inside", group = G4)
+bool alBounce = input.bool(false, "Bounce off triangle support", group = G4)
+
+// ───────────── Types ─────────────
+type Piv
+    int x
+    float y
+
+type Trend
+    int x1
+    float y1
+    int x2
+    float y2
+
+type Pattern
+    int kind            // 1 triangle, 2 falling flag, 3 rising flag, 4 rising wedge
+    Trend up
+    Trend dn
+    float zone
+    float buf
+    int startX
+    array<label> marks
+    int state = 1       // 1 forming, 2 broken
+    int dir = 0
+    int breakBar = 0
+    bool cleared = false
+    bool retested = false
+    bool held = false
+    bool hidden = false // same pattern as the big one, so only the big one is shown
+    int touchBar = 0
+    line u1 = na
+    line u2 = na
+    line d1 = na
+    line d2 = na
+    line a1 = na
+    line a2 = na
+    label tag = na
+
+type Finder
+    string name
+    bool big
+    int len
+    array<Piv> highs
+    array<Piv> lows
+    array<Pattern> done
+    Pattern p = na
+    int usedX = -1
+
+// ───────────── Series ─────────────
+float ema    = ta.ema(close, emaLen)
+float trendE = ta.ema(close, trendLen)
+float atr    = ta.atr(14)
+float volMa  = ta.sma(volume, 20)
+float phS    = ta.pivothigh(high, pivSmall, pivSmall)
+float plS    = ta.pivotlow(low, pivSmall, pivSmall)
+float phB    = ta.pivothigh(high, pivBig, pivBig)
+float plB    = ta.pivotlow(low, pivBig, pivBig)
+bool xUp     = ta.crossover(close, ema)
+bool inAsia  = not na(time(timeframe.period, sAsia, tz))
+bool inLon   = not na(time(timeframe.period, sLon, tz))
+bool inNy    = not na(time(timeframe.period, sNy, tz))
+bool sessOk  = not timeframe.isintraday or inAsia or inLon or inNy
+bool hasVol  = not na(volMa) and volMa > 0
+bool volOk   = hasVol and volume >= volK * volMa
+
+plot(ema, "Fast EMA", color.blue, 2)
+plot(trendE, "Big trend EMA", color.new(color.yellow, 40), 1)
+
+var array<float> closes = array.new<float>()
+closes.push(close)
+
+// ───────────── Helpers ─────────────
+yAt(Trend t, int x) => t.y1 + (t.y2 - t.y1) * (x - t.x1) / (t.x2 - t.x1)
+
+kindName(int k) => k == 1 ? "Ascending triangle" : k == 2 ? "Falling flag" : k == 3 ? "Rising flag" : "Rising wedge"
+
+kindColor(int k) => k == 1 ? color.lime : k == 2 ? color.aqua : k == 3 ? color.orange : color.fuchsia
+
+kindOn(int k) => k == 1 ? useTri : k == 2 ? useFall : k == 3 ? useRise : k == 4 ? useWedge : false
+
+tick(bool ok) => ok ? "[x] " : "[  ] "
+
+score(int dir) =>
+    int n = 0
+    if dir * (close - trendE) > 0
+        n += 1
+    if dir * (close - ema) > 0
+        n += 1
+    if volOk
+        n += 1
+    if sessOk
+        n += 1
+    n
+
+checklist(int dir) =>
+    tick(dir * (close - trendE) > 0) + "With the big trend\n" + tick(dir * (close - ema) > 0) + "Right side of the fast EMA\n" + tick(volOk) + (hasVol ? "Good volume\n" : "Volume (no data)\n") + tick(sessOk) + "In a session"
+
+addPiv(array<Piv> a, int x, float y) =>
+    a.push(Piv.new(x, y))
+    if a.size() > 6
+        a.shift()
+    a.size()
+
+// Longest line through two swings that no candle has closed through. side: 1 = highs, -1 = lows
+// Lines through the newest swing win; the swing before it is only a fallback.
+findTrend(array<Piv> a, int side, float slack) =>
+    Trend best = na
+    int bestSpan = 0
+    int n = a.size()
+    if n >= 2
+        for j = n - 1 to math.max(1, n - 2)
+            if not na(best)
+                break
+            for i = 0 to j - 1
+                Piv s = a.get(i)
+                Piv q = a.get(j)
+                int span = q.x - s.x
+                if span >= minBars and bar_index - s.x <= maxBars and span > bestSpan
+                    float slope = (q.y - s.y) / span
+                    bool ok = true
+                    for k = i + 1 to n - 1
+                        Piv m = a.get(k)
+                        if side * (m.y - (s.y + slope * (m.x - s.x))) > slack * 3
+                            ok := false
+                            break
+                    if ok
+                        for b = s.x to bar_index
+                            if side * (closes.get(b) - (s.y + slope * (b - s.x))) > slack
+                                ok := false
+                                break
+                    if ok
+                        best := Trend.new(s.x, s.y, q.x, q.y)
+                        bestSpan := span
+    best
+
+classify(Trend u, Trend d) =>
+    int x0 = math.max(u.x1, d.x1)
+    int x1 = math.max(u.x2, d.x2)
+    float w0 = yAt(u, x0) - yAt(d, x0)
+    float w1 = yAt(u, x1) - yAt(d, x1)
+    int k = 0
+    if x1 > x0 and w0 >= minHt * atr and w1 > 0
+        float mu = (yAt(u, x1) - yAt(u, x0)) / w0
+        float md = (yAt(d, x1) - yAt(d, x0)) / w0
+        float ratio = w1 / w0
+        if math.abs(mu) <= 0.15 and md >= 0.25
+            k := 1
+        else if mu < -0.15 and md < -0.05 and ratio <= 1.3
+            k := 2
+        else if mu > 0.15 and md > 0.15 and ratio >= 0.75 and ratio <= 1.3
+            k := 3
+        else if mu > 0.05 and md > 0.15 and ratio < 0.75
+            k := 4
+    k
+
+wipeArrows(Pattern p) =>
+    line.delete(p.a1)
+    line.delete(p.a2)
+    p.a1 := na
+    p.a2 := na
+    0
+
+wipe(Pattern p) =>
+    wipeArrows(p)
+    line.delete(p.u1)
+    line.delete(p.u2)
+    line.delete(p.d1)
+    line.delete(p.d2)
+    label.delete(p.tag)
+    for m in p.marks
+        label.delete(m)
+    0
+
+// Forming: lines run a little past the current candle. Broken: only the broken line keeps going.
+stretch(Pattern p, bool big) =>
+    int x = p.state == 1 ? bar_index + 8 : bar_index
+    // never draw the lines past the point where they meet
+    if yAt(p.up, x) - yAt(p.dn, x) < p.zone
+        x := bar_index
+    int xu = p.state == 2 and p.dir == -1 ? p.breakBar : x
+    int xd = p.state == 2 and p.dir == 1 ? p.breakBar : x
+    float ue = yAt(p.up, xu)
+    float de = yAt(p.dn, xd)
+    p.u1.set_xy2(xu, ue)
+    p.u2.set_xy2(xu, ue - p.zone)
+    p.d1.set_xy2(xd, de)
+    p.d2.set_xy2(xd, de + p.zone)
+    if showArr and big and p.state == 1
+        float h = math.max(yAt(p.up, p.startX) - yAt(p.dn, p.startX), 2 * atr) * 0.4
+        int a = bar_index + 3
+        int b = bar_index + 11
+        if p.kind <= 2
+            if na(p.a1)
+                p.a1 := line.new(a, ue, b, ue + h, color = color.blue, width = 3, style = line.style_arrow_right)
+            p.a1.set_xy1(a, yAt(p.up, a))
+            p.a1.set_xy2(b, yAt(p.up, a) + h)
+        if p.kind != 2
+            if na(p.a2)
+                p.a2 := line.new(a, de, b, de - h, color = color.red, width = 3, style = line.style_arrow_right)
+            p.a2.set_xy1(a, yAt(p.dn, a))
+            p.a2.set_xy2(b, yAt(p.dn, a) - h)
+    0
+
+paint(Pattern p, bool big, bool agree) =>
+    color c = p.hidden ? color.new(color.gray, 100) : kindColor(p.kind)
+    p.u1.set_color(c)
+    p.u2.set_color(c)
+    p.d1.set_color(c)
+    p.d2.set_color(c)
+    p.tag.set_text(p.hidden ? "" : (big ? "BIG " : "small ") + kindName(p.kind) + (agree ? "\nboth sizes agree" : ""))
+    p.tag.set_textcolor(c)
+    p.tag.set_color(p.hidden ? c : color.new(c, 80))
+    0
+
+draw(Pattern p, bool big) =>
+    string st = big ? line.style_solid : line.style_dashed
+    int w = big ? 2 : 1
+    float us = yAt(p.up, p.up.x1)
+    float ds = yAt(p.dn, p.dn.x1)
+    p.u1 := line.new(p.up.x1, us, bar_index, us, width = w, style = st)
+    p.u2 := line.new(p.up.x1, us - p.zone, bar_index, us, width = 1, style = st)
+    p.d1 := line.new(p.dn.x1, ds, bar_index, ds, width = w, style = st)
+    p.d2 := line.new(p.dn.x1, ds + p.zone, bar_index, ds, width = 1, style = st)
+    // names go above the big pattern and below the small one so they don't overlap
+    p.tag := label.new(big ? p.up.x1 : p.dn.x1, big ? us : ds, "", style = big ? label.style_label_down : label.style_label_up, size = size.small)
+    stretch(p, big)
+    paint(p, big, false)
+    0
+
+// Each pattern shows only its latest mark
+mark(Pattern p, string txt, bool above, color c, string tip) =>
+    if showMark and not p.hidden
+        for m in p.marks
+            label.delete(m)
+        p.marks.clear()
+        p.marks.push(label.new(bar_index, above ? high : low, txt, style = above ? label.style_label_down : label.style_label_up, color = c, textcolor = color.white, size = size.small, tooltip = tip))
+    0
+
+finish(Finder f) =>
+    Pattern p = f.p
+    wipeArrows(p)
+    if p.hidden or keepN == 0
+        wipe(p)
+    else
+        // stop the lines at the break and fade them
+        int x = p.breakBar
+        float ue = yAt(p.up, x)
+        float de = yAt(p.dn, x)
+        color c = color.new(kindColor(p.kind), 60)
+        p.u1.set_xy2(x, ue)
+        p.u2.set_xy2(x, ue - p.zone)
+        p.d1.set_xy2(x, de)
+        p.d2.set_xy2(x, de + p.zone)
+        p.u1.set_color(c)
+        p.u2.set_color(c)
+        p.d1.set_color(c)
+        p.d2.set_color(c)
+        p.tag.set_textcolor(c)
+        p.tag.set_color(color.new(color.gray, 100))
+        f.done.push(p)
+        if f.done.size() > keepN
+            wipe(f.done.shift())
+    f.usedX := bar_index
+    f.p := na
+    0
+
+// One closed candle for one finder. Returns what happened:
+// 0 nothing, 1 new pattern, 2 broke, 3 broke against the usual direction, 4 retest held, 5 back inside, 6 bounce
+step(Finder f, float ph, float pl) =>
+    int ev = 0
+    int kindOut = 0
+    int dirOut = 0
+    bool shown = false
+    Pattern p = f.p
+    if not na(p)
+        stretch(p, f.big)
+        kindOut := p.kind
+        shown := not p.hidden
+        float u = yAt(p.up, bar_index)
+        float d = yAt(p.dn, bar_index)
+        if p.state == 1
+            int dir = close > u + p.buf ? 1 : close < d - p.buf ? -1 : 0
+            if dir != 0
+                bool usual = p.kind == 1 or (p.kind == 2 ? dir == 1 : dir == -1)
+                dirOut := dir
+                string arrow = dir == 1 ? "Broke up" : "Broke down"
+                if usual
+                    ev := 2
+                    p.state := 2
+                    p.dir := dir
+                    p.breakBar := bar_index
+                    p.cleared := false
+                    p.retested := false
+                    p.held := false
+                    wipeArrows(p)
+                    stretch(p, f.big)
+                    mark(p, arrow + " " + str.tostring(score(dir)) + "/4", dir == -1, dir == 1 ? color.green : color.red, kindName(p.kind) + " (" + f.name + ")\n" + checklist(dir))
+                else
+                    ev := 3
+                    p.breakBar := bar_index
+                    mark(p, arrow + "\n(not the usual way)", dir == -1, color.gray, kindName(p.kind) + " (" + f.name + ") normally breaks the other way")
+                    finish(f)
+            else if u - d <= p.zone or bar_index - p.startX > maxBars * 1.5
+                // the lines met, or the pattern got too old, without a break
+                wipe(p)
+                f.usedX := bar_index
+                f.p := na
+            else if p.kind == 1
+                if low <= d + p.zone
+                    p.touchBar := bar_index
+                if p.touchBar > 0 and bar_index - p.touchBar <= f.len and xUp and close > open
+                    ev := 6
+                    dirOut := 1
+                    p.touchBar := 0
+                    mark(p, "Bounce", false, color.new(color.teal, 30), "Bounced off triangle support and closed back above the fast EMA")
+        else
+            bool isUp = p.dir == 1
+            dirOut := p.dir
+            float ln = isUp ? u : d
+            float gone = p.dir * (close - ln)
+            if isUp ? low > ln + p.buf : high < ln - p.buf
+                p.cleared := true
+            else if p.cleared
+                p.retested := true
+            if gone < -p.zone
+                ev := 5
+                mark(p, "Back inside", isUp, color.gray, "Closed back inside the pattern: the break failed")
+                p.state := 1
+                p.dir := 0
+            else if bar_index - p.breakBar > 24
+                finish(f)
+            else if p.retested and not p.held and gone > 0 and p.dir * (close - open) > 0
+                ev := 4
+                p.held := true
+                mark(p, "Retest held " + str.tostring(score(p.dir)) + "/4", not isUp, isUp ? color.green : color.red, "Came back to the broken line and closed away from it\n" + checklist(p.dir))
+
+    // New swing: look for a pattern
+    bool newPiv = false
+    if not na(ph)
+        addPiv(f.highs, bar_index - f.len, ph)
+        newPiv := true
+    if not na(pl)
+        addPiv(f.lows, bar_index - f.len, pl)
+        newPiv := true
+    Pattern old = f.p
+    if newPiv and not na(atr) and (na(old) ? true : old.state == 1)
+        float slack = 0.1 * atr
+        Trend nu = findTrend(f.highs, 1, slack)
+        Trend nd = findTrend(f.lows, -1, slack)
+        if not na(nu) and not na(nd)
+            int k = classify(nu, nd)
+            if kindOn(k) and close <= yAt(nu, bar_index) and close >= yAt(nd, bar_index) and math.max(nu.x2, nd.x2) > f.usedX
+                bool isNew = true
+                Pattern np = Pattern.new(k, nu, nd, zoneK * atr, slack, math.max(nu.x1, nd.x1), array.new<label>())
+                if not na(old)
+                    // same pattern redrawn with better lines: keep its marks
+                    isNew := old.kind != k
+                    np.touchBar := old.touchBar
+                    np.hidden := old.hidden
+                    for m in old.marks
+                        np.marks.push(m)
+                    old.marks.clear()
+                    wipe(old)
+                f.p := np
+                draw(np, f.big)
+                if isNew and ev == 0
+                    ev := 1
+                    kindOut := k
+                    shown := not np.hidden
+    [ev, kindOut, dirOut, shown]
+
+// ───────────── Run both finders (closed candles only) ─────────────
+newFinder(string name, bool big, int len) =>
+    Finder.new(name, big, len, array.new<Piv>(), array.new<Piv>(), array.new<Pattern>())
+
+var Finder small = newFinder("small", false, pivSmall)
+var Finder large = newFinder("BIG", true, pivBig)
+
+int evB = 0
+int kB = 0
+int dB = 0
+bool shB = false
+int evS = 0
+int kS = 0
+int dS = 0
+bool shS = false
+var bool agree = false
+
+if barstate.isconfirmed
+    if onBig
+        [e1, k1, r1, s1] = step(large, phB, plB)
+        evB := e1
+        kB := k1
+        dB := r1
+        shB := s1
+    if onSmall
+        [e2, k2, r2, s2] = step(small, phS, plS)
+        evS := e2
+        kS := k2
+        dS := r2
+        shS := s2
+    // Same pattern in both sizes: show it once and say so
+    agree := false
+    Pattern ps = small.p
+    Pattern pb = large.p
+    if not na(ps) and not na(pb)
+        agree := ps.kind == pb.kind and ps.state == pb.state and math.abs(yAt(ps.up, bar_index) - yAt(pb.up, bar_index)) <= atr and math.abs(yAt(ps.dn, bar_index) - yAt(pb.dn, bar_index)) <= atr
+    if not na(ps)
+        if ps.hidden != agree
+            ps.hidden := agree
+            paint(ps, false, false)
+    if not na(pb)
+        paint(pb, true, agree)
+
+// ───────────── Alerts ─────────────
+say(string who, int ev, int k, int dir) =>
+    string head = syminfo.ticker + " " + timeframe.period + ": " + who + " " + kindName(k) + " "
+    string side = dir == 1 ? "up" : "down"
+    head + (ev == 1 ? "forming" : ev == 2 ? "broke " + side + ", checklist " + str.tostring(score(dir)) + "/4" : ev == 3 ? "broke " + side + " (not the usual way)" : ev == 4 ? "retest held " + side + ", checklist " + str.tostring(score(dir)) + "/4" : ev == 5 ? "closed back inside" : "bounced off support")
+
+want(int ev) => ev == 1 ? alNew : ev == 2 or ev == 3 ? alBreak : ev == 4 or ev == 5 ? alAfter : ev == 6 ? alBounce : false
+
+if want(evB) and shB
+    alert(say("BIG", evB, kB, dB), alert.freq_once_per_bar_close)
+if want(evS) and shS
+    alert(say("small", evS, kS, dS), alert.freq_once_per_bar_close)
+
+// ───────────── Info panel ─────────────
+status(Pattern p) =>
+    string r = "None"
+    if not na(p)
+        string s = p.state == 2 ? (p.dir == 1 ? "broke up" : "broke down") + (p.held ? ", retest held" : p.retested ? ", retesting" : "") : p.kind == 1 ? "watch both sides" : p.kind == 2 ? "watch for a break up" : "watch for a break down"
+        r := kindName(p.kind) + " - " + s
+    r
+
+var table t = table.new(position.top_right, 2, 6, bgcolor = color.new(#131722, 10), border_width = 1, border_color = color.new(color.gray, 70))
+
+row(int i, string a, string b, color c) =>
+    table.cell(t, 0, i, a, text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, i, b, text_color = c, text_size = size.small, text_halign = text.align_left)
+    0
+
+if barstate.islast and showTable
+    row(0, "Big", onBig ? status(large.p) : "Off", color.white)
+    row(1, "Small", onSmall ? (agree ? "Same as big" : status(small.p)) : "Off", color.white)
+    row(2, "Big trend", close > trendE ? "Up" : close < trendE ? "Down" : "Not enough candles", close > trendE ? color.lime : close < trendE ? color.red : color.gray)
+    row(3, "Fast EMA", close > ema ? "Price above" : "Price below", close > ema ? color.lime : color.red)
+    row(4, "Volume", not hasVol ? "No data" : volOk ? "Good" : "Low", volOk ? color.lime : color.gray)
+    row(5, "Session", inNy ? "New York" : inLon ? "London" : inAsia ? "Asia" : "Closed / quiet", sessOk ? color.lime : color.gray)
+
+// Data window values for checking
+plot(evB, "Big event", display = display.data_window)
+plot(evS, "Small event", display = display.data_window)
+plot(dB, "Big direction", display = display.data_window)
+plot(dS, "Small direction", display = display.data_window)
+plot(kB, "Big kind", display = display.data_window)
+plot(kS, "Small kind", display = display.data_window)
+plot(evB > 1 ? score(dB) : na, "Big checklist", display = display.data_window)
+plot(evS > 1 ? score(dS) : na, "Small checklist", display = display.data_window)
+plot(agree ? 1 : 0, "Sizes agree", display = display.data_window)

@@ -1,4 +1,38 @@
-# Niko Patterns (TradingView indicator)
+# TradingView indicators
+
+- **`niko-pattern-drawer.pine`**: draws the patterns and tells you what they are doing. No trades. Start here.
+- `niko-patterns.pine`: the older version with entries, stops and targets.
+
+# Niko Pattern Drawer
+
+![Preview](pattern-drawer-preview.png)
+
+*Test drawing of 15m gold futures, not a TradingView screenshot.*
+
+It runs both pattern finders at once: **BIG** (thick lines, larger patterns) and **small** (dashed lines, quicker patterns).
+When both find the same pattern it is drawn once and marked "both sizes agree".
+
+| On the chart | Meaning |
+| --- | --- |
+| Green / aqua / orange / purple lines | Ascending triangle / falling flag / rising flag / rising wedge |
+| Blue or red arrow | The break to watch for. Direction only, not a price target. |
+| Broke up / Broke down 3/4 | A candle closed past the line. 3 of 4 checklist items were true. Hover over it to see which. |
+| Retest held | Price came back to the broken line and closed away from it |
+| Back inside | The break failed |
+| Bounce | Price bounced off triangle support |
+| (not the usual way) | The pattern broke opposite to what it normally does |
+| Faded lines | Finished patterns |
+
+Checklist: with the 400 EMA trend, right side of the 9 EMA, good volume, in a session.
+
+**The checklist is context, not a prediction.** In tests on 15m gold and silver, about 46% of breaks moved 3 ATR
+in the break direction before moving 3 ATR against it. A 4/4 score (50%) was not reliably better than a low one.
+
+To install, follow the steps below but paste in `niko-pattern-drawer.pine`. You can choose which events send alerts in settings.
+
+---
+
+# Niko Patterns (older version, with trades)
 
 Finds four chart patterns and marks entries, stops and targets.
 
