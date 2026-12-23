@@ -11,6 +11,9 @@ strategy("MNQ Noise Area Bot (A + C)", "MNQ A+C", overlay = true, initial_capita
 // ───────── SETTINGS ─────────
 string G1 = "Modules"
 bool useA = input.bool(true, "A: Noise area", group = G1)
+const string A1 = "Every half hour (original)"
+const string A2 = "Every hour, on the hour"
+string checksA = input.string(A2, "A check times", options = [A1, A2], group = G1)
 bool useC = input.bool(false, "C: Last half hour (EXPERIMENTAL)", group = G1)
 const string C1 = "1: Original (prior close)"
 const string C2 = "2: Filtered (big day, high volatility)"
@@ -174,8 +177,9 @@ if lastBar and dayOK
 // ───────── MODULE SIGNALS: 1 long, -1 short, 0 none ─────────
 var array<float> pastSigma = array.new<float>()               // past 15:30 sigmas, for C version 2
 bool bandsReady = not na(sigma) and not na(priorClose) and not na(vwap)
+bool checkA = checksA == A1 or closeMin % 60 == 0 // applies to A's entries and trailing exits
 int sigA = 0
-if useA and bandsReady
+if useA and bandsReady and checkA
     sigA := close > longLine ? 1 : close < shortLine ? -1 : 0
 int sigC = 0
 if useC and dayOK and closeMin == 930 and not na(priorClose)
@@ -200,7 +204,7 @@ bool disagree = sigA * sigC == -1
 // A may enter from flat, or reverse its own trade. C may enter only from flat.
 bool enterA = mayEnter and not disagree and sigA != 0 and (pos == 0 or (owner == "A" and pos != sigA))
 bool enterC = mayEnter and not disagree and sigA == 0 and sigC != 0 and pos == 0
-bool exitA = owner == "A" and bandsReady and ((pos == 1 and close < longLine) or (pos == -1 and close > shortLine))
+bool exitA = owner == "A" and bandsReady and checkA and ((pos == 1 and close < longLine) or (pos == -1 and close > shortLine))
 // Safety net: missing data left a trade open past 16:00. Close it on the first bar available.
 bool stray = pos != 0 and (not tradeBar or firstBar)
 
