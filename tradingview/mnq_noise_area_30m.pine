@@ -12,6 +12,9 @@ strategy("MNQ Noise Area Bot (A + C)", "MNQ A+C", overlay = true, initial_capita
 string G1 = "Modules"
 bool useA = input.bool(true, "A: Noise area", group = G1)
 bool useC = input.bool(false, "C: Last half hour (EXPERIMENTAL)", group = G1)
+const string C1 = "1: Original (prior close)"
+const string C2 = "2: Filtered (big day, high volatility)"
+string versionC = input.string(C2, "C version", options = [C1, C2], group = G1)
 string G2 = "Test"
 int contracts = input.int(1, "Contracts", minval = 1, group = G2)
 int fromDate = input.time(timestamp("01 Jan 2010 00:00 +0000"), "New trades from", group = G2)
@@ -22,6 +25,7 @@ bool showPanel = input.bool(true, "Show panel", group = G3)
 
 const string NY = "America/New_York"
 const int DAYS = 14   // sigma lookback, in full sessions
+const int VOL_DAYS = 120 // C version 2: sessions used to judge high volatility
 const int SLOTS = 12  // 10:00, 10:30 ... 15:30
 
 if not (timeframe.isminutes and timeframe.multiplier == 30)
@@ -168,13 +172,25 @@ if lastBar and dayOK
             moves.remove_row(0)
 
 // ───────── MODULE SIGNALS: 1 long, -1 short, 0 none ─────────
+var array<float> pastSigma = array.new<float>()               // past 15:30 sigmas, for C version 2
 bool bandsReady = not na(sigma) and not na(priorClose) and not na(vwap)
 int sigA = 0
 if useA and bandsReady
     sigA := close > longLine ? 1 : close < shortLine ? -1 : 0
 int sigC = 0
 if useC and dayOK and closeMin == 930 and not na(priorClose)
-    sigC := close > priorClose ? 1 : close < priorClose ? -1 : 0
+    if versionC == C1
+        sigC := close > priorClose ? 1 : close < priorClose ? -1 : 0
+    else
+        // Trade only if today's move from the open is at least the usual size (sigma)
+        // and sigma itself is above its median of the past 120 sessions.
+        bool highVol = pastSigma.size() == VOL_DAYS and sigma > pastSigma.median()
+        if highVol and math.abs(close / dayOpen - 1) >= sigma
+            sigC := close > dayOpen ? 1 : -1
+if closeMin == 930 and not na(sigma) // recorded AFTER use, so today is excluded
+    pastSigma.push(sigma)
+    if pastSigma.size() > VOL_DAYS
+        pastSigma.shift()
 
 // ───────── MANAGER ─────────
 int pos = int(math.sign(strategy.position_size))
