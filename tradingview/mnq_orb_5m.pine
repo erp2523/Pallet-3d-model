@@ -1,0 +1,267 @@
+//@version=6
+// MNQ 5-minute bot: Module B only (opening range breakout, ORB).
+// Separate because a 30-minute chart cannot fill a 5-minute break honestly.
+// This script CANNOT see trades in the A + C script. Do not run both sets of alerts on
+// one account: the "one position" and "modules disagree" rules cannot be enforced.
+//
+// TIMING: a 5-minute bar must CLOSE beyond the range; fill at the next bar's open.
+// The protective stop is a resting order, so it can fill inside a bar.
+// The 16:00 exit fills at the 15:55 bar's close (= 16:00) so nothing is held overnight.
+strategy("MNQ ORB Bot (B)", "MNQ B", overlay = true, initial_capital = 50000, default_qty_type = strategy.fixed, default_qty_value = 1, pyramiding = 0, commission_type = strategy.commission.cash_per_contract, commission_value = 1.0, slippage = 2, margin_long = 0, margin_short = 0, process_orders_on_close = false, calc_on_every_tick = false, calc_on_order_fills = false)
+
+// ───────── SETTINGS ─────────
+const string V1 = "1: Stop + 16:00 exit"
+const string V2 = "2: Stop + Module A trail"
+string G1 = "Module"
+bool useB = input.bool(false, "B: Opening range breakout", group = G1)
+string version = input.string(V1, "Exit version", options = [V1, V2], group = G1)
+string G2 = "Test"
+int contracts = input.int(1, "Contracts", minval = 1, group = G2)
+int fromDate = input.time(timestamp("01 Jan 2010 00:00 +0000"), "New trades from", group = G2)
+int toDate = input.time(timestamp("31 Dec 2099 00:00 +0000"), "New trades until", group = G2)
+string skipDates = input.string("20121029,20121030,20181205,20250109", "Extra skip dates (YYYYMMDD)", group = G2)
+string G3 = "Display"
+bool showPanel = input.bool(true, "Show panel", group = G3)
+
+const string NY = "America/New_York"
+const int DAYS = 14   // lookback for sigma and QQQ volume, in full sessions
+const int SLOTS = 12  // 10:00, 10:30 ... 15:30
+
+if not (timeframe.isminutes and timeframe.multiplier == 5)
+    runtime.error("Use a 5-minute chart.")
+if not chart.is_standard
+    runtime.error("Use normal candles. Heikin Ashi, Renko etc. give fake fills.")
+
+// ───────── CALENDAR (New York) ─────────
+// Pine has no exchange calendar, so NYSE rules are coded here.
+// One-off closures go in the "Extra skip dates" setting.
+f_goodFriday(int y) =>
+    int a = y % 19
+    int b = int(math.floor(y / 100))
+    int c = y % 100
+    int d = int(math.floor(b / 4))
+    int e = b % 4
+    int f = int(math.floor((b + 8) / 25))
+    int g = int(math.floor((b - f + 1) / 3))
+    int h = (19 * a + b - d - g + 15) % 30
+    int i = int(math.floor(c / 4))
+    int k = c % 4
+    int l = (32 + 2 * e + 2 * i - h - k) % 7
+    int m = int(math.floor((a + 11 * h + 22 * l) / 451))
+    int n = h + l - 7 * m + 114
+    int easter = timestamp(NY, y, int(math.floor(n / 31)), n % 31 + 1, 12, 0)
+    easter - 2 * 86400000
+
+// Fixed-date holiday: the day itself, or Friday before / Monday after a weekend.
+f_observed(int d, int w, int holiday) =>
+    (d == holiday and w >= 2 and w <= 6) or (d == holiday - 1 and w == 6) or (d == holiday + 1 and w == 2)
+
+f_isHoliday(int t) =>
+    int y = year(t, NY)
+    int m = month(t, NY)
+    int d = dayofmonth(t, NY)
+    int w = dayofweek(t, NY) // 1 = Sunday ... 7 = Saturday
+    int gf = f_goodFriday(y)
+    bool newYear = m == 1 and ((d == 1 and w >= 2 and w <= 6) or (d == 2 and w == 2))
+    bool mlk = m == 1 and w == 2 and d >= 15 and d <= 21
+    bool presidents = m == 2 and w == 2 and d >= 15 and d <= 21
+    bool goodFriday = m == month(gf, NY) and d == dayofmonth(gf, NY)
+    bool memorial = m == 5 and w == 2 and d >= 25
+    bool juneteenth = y >= 2022 and m == 6 and f_observed(d, w, 19)
+    bool july4 = m == 7 and f_observed(d, w, 4)
+    bool labor = m == 9 and w == 2 and d <= 7
+    bool thanks = m == 11 and w == 5 and d >= 22 and d <= 28
+    bool xmas = m == 12 and f_observed(d, w, 25)
+    bool extra = str.contains(skipDates, str.format_time(t, "yyyyMMdd", NY))
+    newYear or mlk or presidents or goodFriday or memorial or juneteenth or july4 or labor or thanks or xmas or extra
+
+// 13:00 closes: July 3, the day after Thanksgiving, December 24.
+f_isEarlyClose(int t) =>
+    int m = month(t, NY)
+    int d = dayofmonth(t, NY)
+    int w = dayofweek(t, NY)
+    (m == 7 and d == 3 and w >= 2 and w <= 5) or (m == 11 and w == 6 and d >= 23 and d <= 29) or (m == 12 and d == 24 and w >= 2 and w <= 5)
+
+// ───────── RESULTS PER MODULE ─────────
+type Tally
+    int trades = 0
+    int wins = 0
+    float won = 0.0
+    float lost = 0.0
+
+method add(Tally this, float profit) =>
+    this.trades += 1
+    if profit > 0
+        this.wins += 1
+        this.won += profit
+    else
+        this.lost -= profit
+
+f_row(table t, int r, string name, Tally x) =>
+    float net = x.won - x.lost
+    color c = net > 0 ? color.teal : net < 0 ? color.red : color.gray
+    table.cell(t, 0, r, name, text_color = color.white, text_halign = text.align_left)
+    table.cell(t, 1, r, str.tostring(x.trades), text_color = color.white)
+    table.cell(t, 2, r, x.trades > 0 ? str.tostring(100.0 * x.wins / x.trades, "0") + "%" : "-", text_color = color.white)
+    table.cell(t, 3, r, str.tostring(net, "#,##0"), text_color = color.white, bgcolor = c)
+    table.cell(t, 4, r, x.lost > 0 ? str.tostring(x.won / x.lost, "0.00") : "-", text_color = color.white)
+
+// ───────── QQQ OPENING VOLUME ─────────
+// Runs on QQQ's own 5-minute bars. Returns today's 9:30-9:35 volume, the average of the
+// prior 14 sessions (today excluded), and the date, so a stale value is never used.
+f_openVolume() =>
+    var array<float> past = array.new<float>()
+    var float vol = na
+    var float avg = na
+    var int day = 0
+    if hour(time, NY) == 9 and minute(time, NY) == 30 and not f_isHoliday(time) and not f_isEarlyClose(time)
+        avg := past.size() == DAYS ? past.avg() : na
+        vol := volume
+        day := year(time, NY) * 10000 + month(time, NY) * 100 + dayofmonth(time, NY)
+        past.push(volume)
+        if past.size() > DAYS
+            past.shift()
+    [vol, avg, day]
+
+[qVol, qAvg, qDay] = request.security("NASDAQ:QQQ", "5", f_openVolume(), lookahead = barmerge.lookahead_off)
+
+// ───────── CLOCK ─────────
+int openMin = hour(time, NY) * 60 + minute(time, NY)
+int closeMin = openMin + 5
+bool holiday = f_isHoliday(time)
+bool early = f_isEarlyClose(time)
+bool inRTH = openMin >= 570 and closeMin <= 960
+bool tradeBar = inRTH and not holiday and not early
+bool firstBar = tradeBar and openMin == 570
+bool lastBar = tradeBar and closeMin == 960
+int slot = tradeBar and closeMin >= 600 and closeMin <= 930 and closeMin % 30 == 0 ? int((closeMin - 600) / 30) : -1
+
+// ───────── DAY STATE ─────────
+var float lastClose = na
+var float priorClose = na
+var float dayOpen = na
+var float rangeHigh = na
+var float rangeLow = na
+var int rangeDir = 0        // direction of the first 5-minute candle
+var bool traded = false     // one trade per day
+var float sumPV = 0.0
+var float sumV = 0.0
+var bool dayOK = false
+var int dayId = 0
+var matrix<float> moves = matrix.new<float>()
+var array<float> today = array.new<float>(SLOTS, na)
+
+int thisDay = year(time, NY) * 10000 + month(time, NY) * 100 + dayofmonth(time, NY)
+if thisDay != dayId
+    dayId := thisDay
+    dayOK := false
+if firstBar
+    priorClose := lastClose
+    dayOpen := open
+    rangeHigh := high
+    rangeLow := low
+    rangeDir := close > open ? 1 : close < open ? -1 : 0
+    traded := false
+    sumPV := 0.0
+    sumV := 0.0
+    today.fill(na)
+    dayOK := true
+if tradeBar
+    sumPV += hlc3 * volume
+    sumV += volume
+if inRTH and not holiday and (not early or closeMin <= 780)
+    lastClose := close
+float vwap = tradeBar and dayOK and sumV > 0 ? sumPV / sumV : na
+
+// ───────── MODULE A BANDS (used only by exit version 2) ─────────
+float sigma = na
+if slot >= 0 and dayOK and moves.rows() == DAYS
+    sigma := array.avg(moves.col(slot))
+float longLine = math.max(math.max(dayOpen, priorClose) * (1 + sigma), vwap)
+float shortLine = math.min(math.min(dayOpen, priorClose) * (1 - sigma), vwap)
+if slot >= 0 and dayOK
+    today.set(slot, math.abs(close / dayOpen - 1))
+if lastBar and dayOK
+    bool complete = true
+    for v in today
+        if na(v)
+            complete := false
+    if complete
+        moves.add_row(moves.rows(), today)
+        if moves.rows() > DAYS
+            moves.remove_row(0)
+bool bandsReady = not na(sigma) and not na(priorClose) and not na(vwap)
+
+// ───────── SIGNAL ─────────
+bool volumeOK = qDay == thisDay and qVol >= qAvg
+bool breakout = (rangeDir == 1 and close > rangeHigh) or (rangeDir == -1 and close < rangeLow)
+// Version 2 waits until its bands exist, so both versions are fully defined from trade one.
+bool ready = version == V1 or (moves.rows() == DAYS and not na(priorClose))
+bool mayEnter = time_close >= fromDate and time_close <= toDate
+bool inWindow = tradeBar and dayOK and closeMin > 575 and closeMin <= 690
+
+int pos = int(math.sign(strategy.position_size))
+bool enterB = useB and mayEnter and inWindow and volumeOK and ready and breakout and not traded and pos == 0
+bool trailB = version == V2 and bandsReady and ((pos == 1 and close < longLine) or (pos == -1 and close > shortLine))
+// Safety net: missing data left a trade open past 16:00. Close it on the first bar available.
+bool stray = pos != 0 and (not tradeBar or firstBar)
+
+var string status = "FLAT"
+string hhmm = str.format_time(time_close, "HH:mm", NY)
+string msg = ""
+
+// Stop filled inside this bar (every other exit already set the status to FLAT).
+if pos == 0 and strategy.closedtrades > strategy.closedtrades[1] and status != "FLAT"
+    msg := "STOPPED OUT | Module B"
+    status := "FLAT"
+
+if stray or (lastBar and pos != 0)
+    strategy.close_all(comment = stray ? "Safety exit" : "16:00 exit", immediately = true)
+    msg := "EXIT " + (pos == 1 ? "LONG" : "SHORT") + " | Module B | " + (stray ? "safety exit" : "end of day")
+    status := "FLAT"
+else if enterB
+    string side = rangeDir == 1 ? "LONG" : "SHORT"
+    float stopPrice = rangeDir == 1 ? rangeLow : rangeHigh
+    strategy.entry("B " + side, rangeDir == 1 ? strategy.long : strategy.short, qty = contracts)
+    strategy.exit("B stop", "B " + side, stop = stopPrice, comment_loss = "B stop")
+    traded := true
+    msg := "ENTER " + side + " | Module B | STOP " + str.tostring(stopPrice, format.mintick)
+    status := side + " (B) since " + hhmm
+else if trailB
+    strategy.close_all(comment = "B trail exit")
+    msg := "EXIT " + (pos == 1 ? "LONG" : "SHORT") + " | Module B | trailing exit"
+    status := "FLAT"
+
+if msg != ""
+    alert(syminfo.ticker + " " + msg + " | qty " + str.tostring(contracts) + " | price " + str.tostring(close, format.mintick) + " | " + hhmm + " NY", alert.freq_once_per_bar_close)
+
+// ───────── CHART ─────────
+bool showRange = tradeBar and dayOK and closeMin <= 690
+plot(showRange ? rangeHigh : na, "Range high", color.teal, 2, plot.style_linebr)
+plot(showRange ? rangeLow : na, "Range low", color.red, 2, plot.style_linebr)
+plot(vwap, "VWAP", color.orange, 2, plot.style_linebr)
+
+// ───────── PANEL (results after commission and slippage) ─────────
+var Tally tB = Tally.new()
+var int counted = 0
+while counted < strategy.closedtrades
+    tB.add(strategy.closedtrades.profit(counted))
+    counted += 1
+
+var int since = na
+if na(since) and tradeBar and mayEnter and ready and qDay == thisDay and not na(qAvg)
+    since := time
+var table panel = table.new(position.top_right, 5, 4, bgcolor = color.new(#131722, 10), border_width = 1)
+if barstate.isfirst
+    table.merge_cells(panel, 0, 0, 4, 0)
+    table.merge_cells(panel, 0, 3, 4, 3)
+if showPanel and barstate.islast
+    color statusColor = str.startswith(status, "LONG") ? color.teal : str.startswith(status, "SHORT") ? color.red : color.gray
+    table.cell(panel, 0, 0, useB ? status : "OFF: turn on in settings", text_color = color.white, bgcolor = statusColor, text_size = size.large)
+    table.cell(panel, 0, 1, "Module", text_color = color.silver, text_halign = text.align_left)
+    table.cell(panel, 1, 1, "Trades", text_color = color.silver)
+    table.cell(panel, 2, 1, "Win", text_color = color.silver)
+    table.cell(panel, 3, 1, "Net $", text_color = color.silver)
+    table.cell(panel, 4, 1, "PF", text_color = color.silver)
+    f_row(panel, 2, version == V1 ? "B v1 stop" : "B v2 trail", tB)
+    table.cell(panel, 0, 3, na(since) ? "Needs 14 full days of data" : "Tested since " + str.format_time(since, "yyyy-MM-dd", NY), text_color = color.silver, text_size = size.small)
